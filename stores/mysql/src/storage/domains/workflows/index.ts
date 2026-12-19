@@ -38,11 +38,14 @@ import type { StepResult, WorkflowRunState, WorkflowRunStatus } from '@mastra/co
 import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { assertRunFence, claimTransaction, DB_NOW_MS, inTransaction, withRunFence } from '../../db/run-fencing';
 import type { Queryable } from '../../db/run-fencing';
+import { indexKey } from '../../db/schema-snapshot';
 import type { StoreOperationsMySQL } from '../operations';
 import { generateTableSQL } from '../operations';
 import { formatTableName, parseDateTime, quoteIdentifier, transformToSqlValue } from '../utils';
 
 const DUPLICATE_KEY_ERROR_CODES = new Set([1062, 'ER_DUP_ENTRY']);
+const DUPLICATE_KEY_NAME_ERROR_CODES = new Set([1061, 'ER_DUP_KEYNAME']);
+const WORKFLOW_SNAPSHOT_STATUS_INDEX = 'mastra_workflow_snapshot_status_idx';
 
 interface WorkflowRow {
   workflow_name: string;
@@ -90,6 +93,15 @@ async function readRunOwner(q: Queryable, runId: string): Promise<RunOwnershipRe
     [runId],
   );
   return rows[0] ? toRunOwnershipRecord(runId, rows[0]) : null;
+}
+
+/**
+ * Expression index backing the status filter in listWorkflowRuns(). MySQL matches a
+ * `JSON_EXTRACT(snapshot, '$.status') = ?` predicate against this indexed expression, so status
+ * scans read only matching snapshots instead of every snapshot of the workflow.
+ */
+function workflowSnapshotStatusIndexSQL(): string {
+  return `CREATE INDEX ${quoteIdentifier(WORKFLOW_SNAPSHOT_STATUS_INDEX, 'index name')} ON ${formatTableName(TABLE_WORKFLOW_SNAPSHOT)} (${quoteIdentifier('workflow_name', 'column name')}, (CAST(${quoteIdentifier('snapshot', 'column name')}->>'$.status' AS CHAR(32) CHARACTER SET utf8mb4) COLLATE utf8mb4_bin), ${quoteIdentifier('createdAt', 'column name')})`;
 }
 
 const SUMMARY_WORKFLOW_ID_SQL = `JSON_EXTRACT(snapshot, '$.parentWorkflow.workflowId')`;
@@ -140,7 +152,7 @@ export class WorkflowsMySQL extends WorkflowsStorage {
 
   /**
    * Returns default index definitions for the workflows domain tables.
-   * Currently no default indexes are defined for workflows.
+   * The status filter index is an expression index created separately in createDefaultIndexes().
    */
   static getDefaultIndexDefs(_prefix: string = ''): CreateIndexOptions[] {
     return [];
@@ -160,6 +172,7 @@ export class WorkflowsMySQL extends WorkflowsStorage {
         tableName: TABLE_WORKFLOW_RUN_OWNERS as TABLE_NAMES,
         schema: RUN_FENCING_TABLE_SCHEMAS[TABLE_WORKFLOW_RUN_OWNERS],
       }),
+      `${workflowSnapshotStatusIndexSQL()};`,
     ];
   }
 
@@ -198,12 +211,23 @@ export class WorkflowsMySQL extends WorkflowsStorage {
 
   /**
    * Creates default indexes for optimal query performance.
-   * Currently no default indexes are defined for workflows.
    */
   async createDefaultIndexes(): Promise<void> {
-    // oxlint-disable-next-line no-useless-return -- Preserve the explicit skip-index guard and its property read.
     if (this.#skipDefaultIndexes) return;
-    // No default indexes for workflows domain
+
+    const snapshot = this.operations.getInitSchemaSnapshot();
+    const statusIndexKey = indexKey(TABLE_WORKFLOW_SNAPSHOT, WORKFLOW_SNAPSHOT_STATUS_INDEX);
+    if (snapshot?.indexes.has(statusIndexKey)) return;
+
+    try {
+      await this.pool.execute(workflowSnapshotStatusIndexSQL());
+      snapshot?.indexes.add(statusIndexKey);
+    } catch (error) {
+      // MySQL has no CREATE INDEX IF NOT EXISTS; concurrent boots can race on the same name.
+      if (!hasErrorCode(error, DUPLICATE_KEY_NAME_ERROR_CODES)) {
+        console.warn(`Failed to create index ${WORKFLOW_SNAPSHOT_STATUS_INDEX}:`, error);
+      }
+    }
   }
 
   /**
