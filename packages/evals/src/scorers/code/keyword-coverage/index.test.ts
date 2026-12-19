@@ -137,4 +137,54 @@ describe('KeywordCoverageMetric', () => {
 
     expect(asMessages.analyzeStepResult).toEqual(asText.analyzeStepResult);
   });
+
+  it.each([
+    {
+      language: 'English',
+      input: 'What are the health benefits of green tea?',
+      related: 'Green tea has health benefits such as antioxidants.',
+      unrelated: 'The stock market crashed yesterday.',
+    },
+    {
+      language: 'Japanese',
+      input: '緑茶の健康効果は何ですか？',
+      related: '緑茶には抗酸化物質などの健康効果があります。',
+      unrelated: '昨日、株式市場が急落しました。',
+    },
+    {
+      language: 'Chinese',
+      input: '绿茶对健康有什么好处？',
+      related: '绿茶对健康有很多好处，比如抗氧化。',
+      unrelated: '昨天股票市场大幅下跌。',
+    },
+  ])('should score a related $language answer above an unrelated one', async ({ input, related, unrelated }) => {
+    const score = async (text: string) =>
+      scorer.run(
+        createAgentTestRun({
+          inputMessages: [createTestMessage({ content: input, role: 'user', id: 'test-input' })],
+          output: [createTestMessage({ content: text, role: 'assistant', id: 'test-output' })],
+        }),
+      );
+
+    const relatedResult = await score(related);
+    const unrelatedResult = await score(unrelated);
+
+    expect(relatedResult.preprocessStepResult?.referenceKeywords.size).toBeGreaterThan(1);
+    expect(relatedResult.score).toBeGreaterThan(0.4);
+    expect(unrelatedResult.score).toBeLessThan(0.2);
+    expect(relatedResult.score).toBeGreaterThan(unrelatedResult.score);
+  });
+
+  it('should not match unrelated Japanese text on shared particles alone', async () => {
+    const inputMessages = [
+      createTestMessage({ content: '緑茶の健康効果は何ですか？', role: 'user', id: 'test-input' }),
+    ];
+    const output = [
+      createTestMessage({ content: '昨日の株式市場は急落しました。', role: 'assistant', id: 'test-output' }),
+    ];
+
+    const result = await scorer.run(createAgentTestRun({ inputMessages, output }));
+    expect(result.score).toBe(0);
+    expect(result.analyzeStepResult?.matchedKeywordsLength).toBe(0);
+  });
 });
